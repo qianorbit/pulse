@@ -3,4 +3,5 @@ Package {
     version: "0.1.0"
     entry: "pulse.main"
     deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }, Dep { name: "abi", source: .Blood }]
+    ffi: Ffi { symbols: ["pulse_abi_identity", "pulse_add_seconds", "pulse_sub_seconds"] }
 }

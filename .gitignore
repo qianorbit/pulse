@@ -6,4 +6,7 @@
 *.exp
 *.o
 *.obj
+*.so
+__pycache__/
+.pytest_cache/
 /pulse

@@ -23,6 +23,36 @@ blood test
 
 The example creates a UTC timestamp and prints it with its context label.
 
+## Use from Python
+
+The Python package requires Python 3.10 or newer. Build the native library from the repository root, then install the package in editable mode:
+
+```sh
+blood build --emit cdylib --emit-header pulse.h
+python -m pip install -e ./python
+```
+
+On Linux, the package looks for `libpulse.so` in the repository root. If the library is elsewhere, point `PULSE_LIBRARY` to its full path (use the platform's generated library filename, such as `libpulse.dylib` on macOS or `pulse.dll` on Windows):
+
+```sh
+export PULSE_LIBRARY="$PWD/libpulse.so"
+```
+
+```python
+from datetime import datetime, timezone
+from pulse import Pulse
+
+start = Pulse.from_datetime(datetime(2026, 12, 31, 23, 59, 0, tzinfo=timezone.utc))
+later = start.add_seconds(90)
+earlier = later.sub_seconds(30)
+
+print(start.isoformat())            # 2026-12-31T23:59:00Z
+print(later.to_datetime())         # 2027-01-01 00:00:30+00:00
+print(earlier.epoch_seconds)
+```
+
+`Pulse.from_epoch_seconds(value)` is also available when you already have a Unix timestamp. `from_datetime` requires a timezone-aware `datetime` with whole-second precision; naive and sub-second values are rejected. The native Blood API currently performs whole-second UTC epoch arithmetic only. Python's standard library handles datetime conversion and display; Blood-backed local-time, IANA-zone, DST, and sub-second operations are not currently provided by the Python package.
+
 ## Create timestamps
 
 ```blood

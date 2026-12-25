@@ -189,6 +189,26 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malform
     0
 }
 
+/// Minimal C ABI smoke-test export. Returns the input unchanged.
+@export("pulse_abi_identity")
+pub fn pulse_abi_identity(value: i64) -> i64 {
+    value
+}
+
+/// Add an exact number of whole seconds to a Unix timestamp.
+/// The ABI is intentionally limited to UTC epoch seconds; timezone conversion
+/// and civil-time parsing remain the caller's responsibility.
+@export("pulse_add_seconds")
+pub fn pulse_add_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 {
+    epoch_seconds + delta_seconds
+}
+
+/// Subtract an exact number of whole seconds from a Unix timestamp.
+@export("pulse_sub_seconds")
+pub fn pulse_sub_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 {
+    epoch_seconds - delta_seconds
+}
+
 // ---- tests -----------------------------------------------------------------
 
 test "utc builds and formats as ISO 8601" {
@@ -224,4 +244,9 @@ test "now and zone constructors carry their context" {
         assert Pulse.zone("Europe/Paris", 2020, 1, 2, 3, 4, 5)?.zone_label() == "Europe/Paris"
         assert Pulse.utcnow().to_string().len() > 0
     }
+}
+
+test "C ABI epoch arithmetic exports are usable" {
+    assert pulse_add_seconds(1700000000, 90) == 1700000090
+    assert pulse_sub_seconds(1700000000, 60) == 1699999940
 }
