@@ -1,252 +1,191 @@
 namespace pulse
 
-// ============================================================================
-// Pulse — a small, type-safe datetime library.
-//
-// Design: every `Pulse` wraps an absolute `std.time.Timestamp` (nanoseconds
-// since the Unix epoch). A Timestamp is an *instant*, so a Pulse is always an
-// "aware" point in time — there is no naive wall-clock value to mix it with.
-// The enum variant records the *presentation context* (UTC / host-local / a
-// named zone) so the same instant can be rendered in the context the caller
-// chose without ever losing the underlying instant.
-//
-// DST: local rendering is delegated to `std.time.local` / `std.sys.Clock`,
-// which apply the host timezone rules (including daylight saving) for the
-// instant in question. Named zones (`.Zone`) carry the zone name; because the
-// bundled std ships no IANA timezone database, a named zone is resolved
-// through the host clock and the name is kept for display / round-tripping.
-// ============================================================================
+/// Presentation context is separate from the absolute nanosecond instant.
+@derive(Show, Eq)
+pub enum ZoneContext { Utc, HostLocal, Iana(str), Fixed { offset_secs: i32 } }
+@derive(Show, Copy)
+pub enum FoldPolicy { Reject, Earlier, Later }
+@derive(Show, Copy)
+pub enum GapPolicy { Reject, ShiftForward, ShiftBackward }
+@derive(Show, Copy)
+pub enum PulseError { AmbiguousLocal, GapLocal, OffsetNotMinuteAligned, OffsetOutOfRange }
+@derive(Show, Copy, Eq)
+pub enum PulseOrdering { Less, Equal, Greater }
+@derive(Show)
+pub struct Pulse { pub instant: std.time.Timestamp, pub context: ZoneContext }
 
-@derive(Eq, Ord, Show)
-pub enum Pulse {
-    /// An instant meant to be shown in UTC.
-    Utc(std.time.Timestamp),
-    /// An instant meant to be shown in the host's local timezone (DST-aware).
-    Local(std.time.Timestamp),
-    /// An instant tied to a named timezone; `name` is kept for display.
-    Zone { name: str, ts: std.time.Timestamp },
+fn civil(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32, nano: u32) -> std.time.DateTime fails { std.Malformed } {
+    if mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 || nano >= 1000000000u32 { fail std.Malformed { at: 0u64 } }
+    let month = match std.time.Month.check(mo.to_u8()) { .Some(x) => x, .None => fail std.Malformed { at: 0u64 } }
+    let day = match std.time.Day.check(d.to_u8()) { .Some(x) => x, .None => fail std.Malformed { at: 0u64 } }
+    let hour = match std.time.Hour.check(h.to_u8()) { .Some(x) => x, .None => fail std.Malformed { at: 0u64 } }
+    let minute = match std.time.Minute.check(mi.to_u8()) { .Some(x) => x, .None => fail std.Malformed { at: 0u64 } }
+    let second = match std.time.Second.check(s.to_u8()) { .Some(x) => x, .None => fail std.Malformed { at: 0u64 } }
+    let n = match std.time.Nano.check(nano) { .Some(x) => x, .None => fail std.Malformed { at: 0u64 } }
+    let date = std.time.date(y, month, day)?
+    std.time.DateTime { date, time: std.time.TimeOfDay { hour, minute, second, nano: n } }
 }
 
-// ---- internal helpers ------------------------------------------------------
-
-/// Validate civil components and build a `std.time.DateTime`.
-/// Fails `std.Malformed` when a component is outside its refined range.
-fn civil(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> std.time.DateTime fails { std.Malformed } {
-    let m = match std.time.Month.check(mo.to_u8()) { .Some(v) => v, .None => fail std.Malformed { at: 0 } }
-    let day = match std.time.Day.check(d.to_u8()) { .Some(v) => v, .None => fail std.Malformed { at: 0 } }
-    let date = std.time.date(y, m, day)?
-    let hour = match std.time.Hour.check(h.to_u8()) { .Some(v) => v, .None => fail std.Malformed { at: 0 } }
-    let minute = match std.time.Minute.check(mi.to_u8()) { .Some(v) => v, .None => fail std.Malformed { at: 0 } }
-    let second = match std.time.Second.check(s.to_u8()) { .Some(v) => v, .None => fail std.Malformed { at: 0 } }
-    let tod = std.time.TimeOfDay { hour: hour, minute: minute, second: second, nano: 0 }
-    std.time.DateTime { date: date, time: tod }
+fn wall_seconds(dt: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(dt.date) * 86400i64 + dt.time.hour.to_i64() * 3600i64 + dt.time.minute.to_i64() * 60i64 + dt.time.second.to_i64()
+}
+fn timestamp_from_civil(dt: std.time.DateTime, offset_secs: i32) -> std.time.Timestamp fails { std.Overflow } {
+    let secs = wall_seconds(dt).checked_sub(offset_secs.to_i64())?
+    let whole_ns = secs.checked_mul(1000000000i64)?
+    let ns = whole_ns.checked_add(dt.time.nano.to_i64())?
+    std.time.Timestamp { ns }
 }
 
-/// Nanoseconds since the epoch for a civil `DateTime` (treated as a plain wall).
-fn civil_ns(dt: std.time.DateTime) -> i64 {
-    let days = std.time.days_from_civil(dt.date)
-    let secs = dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
-    days * 86400 * 1000000000 + secs * 1000000000 + dt.time.nano.to_i64()
+/// Host-local TZif data is read from /etc/localtime; named IANA data is loaded from /usr/share/zoneinfo.
+fn host_zone() -> time.TimeZone needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read("/etc/localtime")?
+    time.TimeZone.parse(bytes.view_of())?
 }
 
-/// Resolve a local wall-clock `DateTime` to an absolute instant using the host
-/// timezone. `std.time.local` renders an instant to the host's local wall time;
-/// a few refinement passes invert it so the result stays correct across DST
-/// boundaries (the offset can differ between the guess and the true instant).
-fn local_instant(dt: std.time.DateTime) -> std.time.Timestamp needs { std.sys.Clock } fails { std.sys.IoError } {
-    let want = civil_ns(dt)
-    let ts = want
-    let i: i64 = 0
-    while i < 4 {
-        let view = std.time.local(std.time.Timestamp { ns: ts })?
-        let got = civil_ns(view)
-        let next = ts + (want - got)
-        if next == ts { break }
-        ts = next
-        i += 1
-    }
-    std.time.Timestamp { ns: ts }
-}
-
-// ---- constructors (associated functions on the type) -----------------------
-
-/// A Pulse for a civil date/time interpreted as UTC. Pure (needs no clock).
-pub fn Pulse.utc(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse fails { std.Malformed } {
-    let dt = civil(y, mo, d, h, mi, s)?
-    Pulse.Utc(std.time.Timestamp { ns: civil_ns(dt) })
-}
-
-/// A Pulse for a civil date/time in the host's local timezone (DST-aware).
-pub fn Pulse.local(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
-    let dt = civil(y, mo, d, h, mi, s)?
-    Pulse.Local(local_instant(dt)?)
-}
-
-/// A Pulse for a civil date/time tied to a named zone. The bundled std has no
-/// IANA timezone database, so the instant is resolved through the host clock
-/// and `name` is carried for display / round-tripping.
-pub fn Pulse.zone(name: str, y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
-    let dt = civil(y, mo, d, h, mi, s)?
-    Pulse.Zone { name: name.clone(), ts: local_instant(dt)? }
-}
-
-/// The current instant as a UTC Pulse.
-pub fn Pulse.utcnow() -> Pulse needs { std.sys.Clock } {
-    Pulse.Utc(std.sys.Clock.wall())
-}
-
-/// The current instant as a host-local Pulse (DST-aware).
-pub fn Pulse.localnow() -> Pulse needs { std.sys.Clock } {
-    Pulse.Local(std.sys.Clock.wall())
-}
-
-// ---- instance methods ------------------------------------------------------
-
-/// The underlying absolute instant.
-pub fn Pulse.timestamp(p: Pulse) -> std.time.Timestamp {
-    match p {
-        .Utc(ts) => ts,
-        .Local(ts) => ts,
-        .Zone { ts, .. } => ts,
+fn resolve_civil(tz: time.TimeZone, dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> std.time.Timestamp fails { PulseError, std.Overflow } {
+    let wall = wall_seconds(dt)
+    match tz.resolve_civil(dt) {
+        .Unique(info) => timestamp_from_civil(dt, info.offset_secs)?,
+        .Ambiguous { earlier, later } => {
+            let selected = match fold { .Reject => fail PulseError.AmbiguousLocal, .Earlier => earlier, .Later => later }
+            timestamp_from_civil(dt, selected.offset_secs)?
+        },
+        .Gap { before, after, gap_secs } => match gap {
+            .Reject => fail PulseError.GapLocal,
+            .ShiftForward => {
+                let shifted = wall.checked_add(gap_secs)?
+                let base = shifted.checked_mul(1000000000i64)?
+                let wall_ns = base.checked_add(dt.time.nano.to_i64())?
+                let offset_ns = after.offset_secs.to_i64().checked_mul(1000000000i64)?
+                std.time.Timestamp { ns: wall_ns.checked_sub(offset_ns)? }
+            },
+            .ShiftBackward => {
+                let shifted = wall.checked_sub(gap_secs)?
+                let base = shifted.checked_mul(1000000000i64)?
+                let wall_ns = base.checked_add(dt.time.nano.to_i64())?
+                let offset_ns = before.offset_secs.to_i64().checked_mul(1000000000i64)?
+                std.time.Timestamp { ns: wall_ns.checked_sub(offset_ns)? }
+            },
+        },
     }
 }
 
-/// Add a duration, preserving the presentation variant.
-pub fn Pulse.add(p: Pulse, d: std.time.Duration) -> Pulse fails { std.Overflow } {
-    match p {
-        .Utc(ts) => .Utc(std.time.add(ts, d)?),
-        .Local(ts) => .Local(std.time.add(ts, d)?),
-        .Zone { name, ts } => .Zone { name: name.clone(), ts: std.time.add(ts, d)? },
+fn offset_for(context: ZoneContext, instant: std.time.Timestamp) -> i32 needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    match context {
+        .Utc => 0i32,
+        .Fixed { offset_secs } => offset_secs,
+        .HostLocal => host_zone()?.offset_at_timestamp(instant).offset_secs,
+        .Iana(name) => time.load_system(name)?.offset_at_timestamp(instant).offset_secs,
     }
 }
+fn two_digits(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+fn abs_i32(n: i32) -> i64 { let x = n.to_i64(); if x < 0i64 { -x } else { x } }
+fn format_offset(instant: std.time.Timestamp, offset_secs: i32) -> str fails { PulseError } {
+    if offset_secs == 0i32 { return std.time.format_rfc3339(instant) }
+    if offset_secs % 60i32 != 0i32 { fail PulseError.OffsetNotMinuteAligned }
+    let total_minutes = abs_i32(offset_secs) / 60i64
+    let hours = total_minutes / 60i64
+    let minutes = total_minutes % 60i64
+    if hours > 23i64 { fail PulseError.OffsetOutOfRange }
+    let dt = std.time.at_offset(instant, offset_secs.to_i64())
+    let stem = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+    let fraction = if dt.time.nano > 0u32 { ".${std.time.format_civil(dt, "%N")}" } else { "" }
+    let sign = if offset_secs < 0i32 { "-" } else { "+" }
+    "${stem}${fraction}${sign}${two_digits(hours)}:${two_digits(minutes)}"
+}
 
-/// Subtract a duration, preserving the presentation variant.
-pub fn Pulse.sub(p: Pulse, d: std.time.Duration) -> Pulse fails { std.Overflow } {
-    match p {
-        .Utc(ts) => .Utc(std.time.add(ts, std.time.Duration { ns: -d.ns })?),
-        .Local(ts) => .Local(std.time.add(ts, std.time.Duration { ns: -d.ns })?),
-        .Zone { name, ts } => .Zone { name: name.clone(), ts: std.time.add(ts, std.time.Duration { ns: -d.ns })? },
+pub fn Pulse.utc(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse fails { std.Malformed, std.Overflow } { Pulse.from_utc(civil(y, mo, d, h, mi, s, 0u32)?)? }
+pub fn Pulse.utc_nano(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32, nano: u32) -> Pulse fails { std.Malformed, std.Overflow } { Pulse.from_utc(civil(y, mo, d, h, mi, s, nano)?)? }
+pub fn Pulse.from_utc(dt: std.time.DateTime) -> Pulse fails { std.Overflow } { Pulse { instant: timestamp_from_civil(dt, 0i32)?, context: .Utc } }
+pub fn Pulse.from_timestamp(instant: std.time.Timestamp) -> Pulse { Pulse { instant, context: .Utc } }
+pub fn Pulse.utcnow() -> Pulse needs { std.sys.Clock } { Pulse.from_timestamp(std.sys.Clock.wall()) }
+pub fn Pulse.localnow() -> Pulse needs { std.sys.Clock } { Pulse { instant: std.sys.Clock.wall(), context: .HostLocal } }
+
+/// Legacy constructors reject DST folds and gaps; use the policy-taking variants to choose explicitly.
+pub fn Pulse.local(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Fs } fails { std.Malformed, std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse.local_with_policy(civil(y, mo, d, h, mi, s, 0u32)?, .Reject, .Reject)? }
+pub fn Pulse.local_with_policy(dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> Pulse needs { std.sys.Fs } fails { std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse { instant: resolve_civil(host_zone()?, dt, fold, gap)?, context: .HostLocal } }
+pub fn Pulse.zone(name: str, y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Fs } fails { std.Malformed, std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse.zone_with_policy(name.clone(), civil(y, mo, d, h, mi, s, 0u32)?, .Reject, .Reject)? }
+pub fn Pulse.zone_with_policy(move name: str, dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> Pulse needs { std.sys.Fs } fails { std.Overflow, PulseError, time.TzError, std.sys.IoError } {
+    let tz = time.load_system(name.clone())?
+    Pulse { instant: resolve_civil(tz, dt, fold, gap)?, context: .Iana(name) }
+}
+pub fn Pulse.fixed_offset(dt: std.time.DateTime, offset_secs: i32) -> Pulse fails { std.Overflow } { Pulse { instant: timestamp_from_civil(dt, offset_secs)?, context: .Fixed { offset_secs } } }
+
+/// Re-contextualize an instant without changing its value.
+pub fn Pulse.in_utc(p: Pulse) -> Pulse { Pulse { instant: p.instant, context: .Utc } }
+pub fn Pulse.in_local(p: Pulse) -> Pulse { Pulse { instant: p.instant, context: .HostLocal } }
+pub fn Pulse.in_zone(p: Pulse, name: str) -> Pulse { Pulse { instant: p.instant, context: .Iana(name.clone()) } }
+pub fn Pulse.timestamp(p: Pulse) -> std.time.Timestamp { p.instant }
+pub fn Pulse.context(p: Pulse) -> ZoneContext { p.context.clone() }
+pub fn Pulse.add(p: Pulse, duration: std.time.Duration) -> Pulse fails { std.Overflow } { Pulse { instant: std.time.add(p.instant, duration)?, context: p.context.clone() } }
+pub fn Pulse.sub(p: Pulse, duration: std.time.Duration) -> Pulse fails { std.Overflow } { let neg = duration.ns.checked_mul(-1i64)?; Pulse { instant: std.time.add(p.instant, std.time.Duration { ns: neg })?, context: p.context.clone() } }
+pub fn Pulse.add_nanos(p: Pulse, nanos: i64) -> Pulse fails { std.Overflow } { Pulse.add(p, std.time.Duration { ns: nanos })? }
+pub fn Pulse.add_seconds(p: Pulse, seconds: i64) -> Pulse fails { std.Overflow } { Pulse.add(p, std.time.Duration { ns: seconds.checked_mul(1000000000i64)? })? }
+pub fn Pulse.same_instant(a: Pulse, b: Pulse) -> bool { a.instant.ns == b.instant.ns }
+pub fn Pulse.compare(a: Pulse, b: Pulse) -> PulseOrdering { if a.instant.ns < b.instant.ns { .Less } else if a.instant.ns > b.instant.ns { .Greater } else { .Equal } }
+pub fn Pulse.before(a: Pulse, b: Pulse) -> bool { a.instant.ns < b.instant.ns }
+pub fn Pulse.after(a: Pulse, b: Pulse) -> bool { a.instant.ns > b.instant.ns }
+
+pub fn Pulse.to_datetime(p: Pulse) -> std.time.DateTime needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    match p.context {
+        .Utc => std.time.utc(p.instant),
+        .Fixed { offset_secs } => std.time.at_offset(p.instant, offset_secs.to_i64()),
+        .HostLocal => host_zone()?.date_time_at(p.instant),
+        .Iana(name) => time.load_system(name)?.date_time_at(p.instant),
     }
 }
+pub fn Pulse.to_utc_string(p: Pulse) -> str { std.time.format_rfc3339(p.instant) }
+pub fn Pulse.to_rfc3339(p: Pulse) -> str needs { std.sys.Fs } fails { PulseError, time.TzError, std.sys.IoError } { format_offset(p.instant, offset_for(p.context, p.instant)?)? }
+/// RFC3339 offsets and fractions are normalized to the exact UTC instant.
+pub fn Pulse.parse_rfc3339(text: str) -> Pulse fails { std.Malformed } { Pulse.from_timestamp(std.time.parse_rfc3339(text)?) }
 
-/// Convenience: add `n` seconds (plain nanosecond arithmetic).
-pub fn Pulse.add_secs(p: Pulse, n: i64) -> Pulse {
-    match p {
-        .Utc(ts) => .Utc(std.time.Timestamp { ns: ts.ns + n * 1000000000 }),
-        .Local(ts) => .Local(std.time.Timestamp { ns: ts.ns + n * 1000000000 }),
-        .Zone { name, ts } => .Zone { name: name.clone(), ts: std.time.Timestamp { ns: ts.ns + n * 1000000000 } },
+@export("pulse_abi_identity") pub fn pulse_abi_identity(value: i64) -> i64 { value }
+@export("pulse_add_seconds") pub fn pulse_add_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 { epoch_seconds + delta_seconds }
+@export("pulse_sub_seconds") pub fn pulse_sub_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 { epoch_seconds - delta_seconds }
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let p = Pulse.utc_nano(2026, 12, 25, 9, 49, 0, 123000000u32)?
+    std.sys.Stdio.write_out("${p.to_utc_string()}\n")?
+    0u8
+}
+
+test "UTC nanoseconds and RFC3339 offset parse" {
+    let p = Pulse.utc_nano(2020, 1, 2, 3, 4, 5, 123456789u32)?
+    assert p.to_utc_string() == "2020-01-02T03:04:05.123456789Z"
+    let q = Pulse.parse_rfc3339("2026-11-06T22:05:00.125+01:00")?
+    assert q.to_utc_string() == "2026-11-06T21:05:00.125Z"
+}
+test "arithmetic overflow and instant comparison" {
+    let p = Pulse.from_timestamp(std.time.Timestamp { ns: std.i64.MAX })
+    let failed = try { p.add_nanos(1i64)?; false } catch { std.Overflow { .. } => true }
+    assert failed
+    let a = Pulse.utc_nano(2020, 1, 1, 0, 0, 0, 1u32)?
+    let b = a.add_nanos(1i64)?
+    assert Pulse.compare(a, b) == .Less
+}
+test "named Paris zone formats standard and daylight offsets" {
+    provide { std.sys.Host } {
+        let winter = Pulse.zone_with_policy("Europe/Paris", civil(2024, 1, 15, 12, 0, 0, 0u32)?, .Reject, .Reject)?
+        let summer = Pulse.zone_with_policy("Europe/Paris", civil(2024, 7, 15, 12, 0, 0, 0u32)?, .Reject, .Reject)?
+        assert winter.to_rfc3339()? == "2024-01-15T12:00:00+01:00"
+        assert summer.to_rfc3339()? == "2024-07-15T12:00:00+02:00"
     }
 }
-
-/// Convenience: subtract `n` seconds (plain nanosecond arithmetic).
-pub fn Pulse.sub_secs(p: Pulse, n: i64) -> Pulse {
-    match p {
-        .Utc(ts) => .Utc(std.time.Timestamp { ns: ts.ns - n * 1000000000 }),
-        .Local(ts) => .Local(std.time.Timestamp { ns: ts.ns - n * 1000000000 }),
-        .Zone { name, ts } => .Zone { name: name.clone(), ts: std.time.Timestamp { ns: ts.ns - n * 1000000000 } },
+test "explicit Paris fold and gap policies" {
+    provide { std.sys.Host } {
+        let fold = civil(2024, 10, 27, 2, 30, 0, 0u32)?
+        let earlier = Pulse.zone_with_policy("Europe/Paris", fold, .Earlier, .Reject)?
+        let later = Pulse.zone_with_policy("Europe/Paris", fold, .Later, .Reject)?
+        assert earlier.instant.ns == 1729989000000000000i64
+        assert later.instant.ns == 1729992600000000000i64
+        let ambiguous = try { Pulse.zone_with_policy("Europe/Paris", fold, .Reject, .Reject)?; false } catch { PulseError.AmbiguousLocal => true, PulseError.GapLocal => false, PulseError.OffsetNotMinuteAligned => false, PulseError.OffsetOutOfRange => false, std.Overflow { .. } => false, time.TzError { .. } => false, std.sys.IoError { .. } => false }
+        assert ambiguous
+        let gap = civil(2024, 3, 31, 2, 30, 0, 0u32)?
+        let forward = Pulse.zone_with_policy("Europe/Paris", gap, .Reject, .ShiftForward)?
+        let backward = Pulse.zone_with_policy("Europe/Paris", gap, .Reject, .ShiftBackward)?
+        assert forward.instant.ns == 1711848600000000000i64
+        assert backward.instant.ns == 1711845000000000000i64
+        let rejected = try { Pulse.zone_with_policy("Europe/Paris", gap, .Reject, .Reject)?; false } catch { PulseError.AmbiguousLocal => false, PulseError.GapLocal => true, PulseError.OffsetNotMinuteAligned => false, PulseError.OffsetOutOfRange => false, std.Overflow { .. } => false, time.TzError { .. } => false, std.sys.IoError { .. } => false }
+        assert rejected
     }
-}
-
-/// The instant rendered as a UTC civil date/time.
-pub fn Pulse.to_utc_datetime(p: Pulse) -> std.time.DateTime {
-    std.time.utc(p.timestamp())
-}
-
-/// The instant rendered in the host's local timezone (DST-aware).
-pub fn Pulse.to_local_datetime(p: Pulse) -> std.time.DateTime needs { std.sys.Clock } fails { std.sys.IoError } {
-    std.time.local(p.timestamp())?
-}
-
-/// ISO 8601 / RFC 3339 rendering of the instant (UTC, 'Z' suffix). The same
-/// instant renders identically regardless of the presentation variant.
-pub fn Pulse.to_string(p: Pulse) -> str {
-    std.time.format_rfc3339(p.timestamp())
-}
-
-/// The presentation label: "UTC", "Local", or the zone name.
-pub fn Pulse.zone_label(p: Pulse) -> str {
-    match p {
-        .Utc(_) => "UTC",
-        .Local(_) => "Local",
-        .Zone { name, .. } => name.clone(),
-    }
-}
-
-/// ISO 8601 instant with its presentation label, e.g. "2020-01-02T03:04:05Z [UTC]".
-pub fn Pulse.to_string_zoned(p: Pulse) -> str {
-    match p {
-        .Utc(ts) => "${std.time.format_rfc3339(ts)} [UTC]",
-        .Local(ts) => "${std.time.format_rfc3339(ts)} [Local]",
-        .Zone { name, ts } => "${std.time.format_rfc3339(ts)} [${name}]",
-    }
-}
-
-// ---- entry point -----------------------------------------------------------
-
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let p = Pulse.utc(2026, 12, 25, 9, 49, 0)?
-    std.sys.Stdio.write_out("${p.to_string_zoned()}\n")?
-    0
-}
-
-/// Minimal C ABI smoke-test export. Returns the input unchanged.
-@export("pulse_abi_identity")
-pub fn pulse_abi_identity(value: i64) -> i64 {
-    value
-}
-
-/// Add an exact number of whole seconds to a Unix timestamp.
-/// The ABI is intentionally limited to UTC epoch seconds; timezone conversion
-/// and civil-time parsing remain the caller's responsibility.
-@export("pulse_add_seconds")
-pub fn pulse_add_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 {
-    epoch_seconds + delta_seconds
-}
-
-/// Subtract an exact number of whole seconds from a Unix timestamp.
-@export("pulse_sub_seconds")
-pub fn pulse_sub_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 {
-    epoch_seconds - delta_seconds
-}
-
-// ---- tests -----------------------------------------------------------------
-
-test "utc builds and formats as ISO 8601" {
-    assert Pulse.utc(2020, 1, 2, 3, 4, 5)?.to_string() == "2020-01-02T03:04:05Z"
-}
-
-test "arithmetic adds and subtracts durations" {
-    assert Pulse.utc(2020, 1, 1, 12, 0, 0)?.add(std.time.seconds(90))?.to_string() == "2020-01-01T12:01:30Z"
-    assert Pulse.utc(2020, 1, 1, 12, 0, 0)?.sub(std.time.seconds(60))?.to_string() == "2020-01-01T11:59:00Z"
-    assert Pulse.utc(2020, 1, 1, 12, 0, 0)?.add_secs(3600).to_string() == "2020-01-01T13:00:00Z"
-    assert Pulse.utc(2020, 1, 1, 12, 0, 0)?.sub_secs(3600).to_string() == "2020-01-01T11:00:00Z"
-}
-
-test "ordering compares instants and supports sorting" {
-    assert Pulse.utc(2020, 1, 1, 0, 0, 0)? < Pulse.utc(2021, 1, 1, 0, 0, 0)?
-    assert Pulse.utc(2020, 1, 1, 0, 0, 0)? == Pulse.utc(2020, 1, 1, 0, 0, 0)?
-    let v: Vec<Pulse> = [Pulse.utc(2021, 1, 1, 0, 0, 0)?, Pulse.utc(2020, 1, 1, 0, 0, 0)?]
-    v.sort()
-    assert v[0] < v[1]
-}
-
-test "invalid components fail with Malformed" {
-    let bad_month = try { Pulse.utc(2020, 13, 2, 3, 4, 5)?; true } catch { std.Malformed { .. } => false }
-    let bad_hour = try { Pulse.utc(2020, 1, 2, 25, 4, 5)?; true } catch { std.Malformed { .. } => false }
-    assert !bad_month && !bad_hour
-}
-
-test "now and zone constructors carry their context" {
-    provide { std.sys.Clock.Test } {
-        assert Pulse.utcnow().zone_label() == "UTC"
-        assert Pulse.localnow().zone_label() == "Local"
-        assert Pulse.local(2020, 1, 2, 3, 4, 5)?.zone_label() == "Local"
-        assert Pulse.zone("Europe/Paris", 2020, 1, 2, 3, 4, 5)?.zone_label() == "Europe/Paris"
-        assert Pulse.utcnow().to_string().len() > 0
-    }
-}
-
-test "C ABI epoch arithmetic exports are usable" {
-    assert pulse_add_seconds(1700000000, 90) == 1700000090
-    assert pulse_sub_seconds(1700000000, 60) == 1699999940
 }

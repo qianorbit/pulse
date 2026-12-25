@@ -1,11 +1,11 @@
 # Pulse
 
-> Clear, type-aware timestamps for Blood. Create UTC or host-local instants, do arithmetic, format them, and compare them without mixing timestamp contexts by accident.
+> Clear, type-aware timestamps for Blood. Every `Pulse` pairs an absolute nanosecond instant with a presentation context — UTC, host-local, a named IANA zone, or a fixed offset — so the same moment can be rendered without ever losing the instant.
 
 ## Requirements
 
 - Blood compiler 0.0.22 or compatible
-- A supported host environment for local-time operations
+- A host timezone database for local and named-zone operations (`/etc/localtime` and `/usr/share/zoneinfo`)
 
 ## Get started
 
@@ -21,18 +21,88 @@ Run the test suite:
 blood test
 ```
 
-The example creates a UTC timestamp and prints it with its context label.
+The example creates a UTC timestamp with nanosecond precision and prints it as RFC 3339.
+
+## Core concepts
+
+A `Pulse` stores an absolute `std.time.Timestamp` (nanoseconds since the Unix epoch) plus a `ZoneContext` that controls presentation only:
+
+| Context | Meaning |
+| --- | --- |
+| `.Utc` | Render in UTC |
+| `.HostLocal` | Render in the host's local timezone (DST-aware) |
+| `.Iana(name)` | Render in a named IANA zone such as `Europe/Paris` |
+| `.Fixed { offset_secs }` | Render at a fixed UTC offset |
+
+The instant is always an absolute point in time; the context only chooses how it is displayed. `Pulse.in_utc`, `Pulse.in_local`, and `Pulse.in_zone` re-contextualize a value without changing the instant.
+
+## Create timestamps
+
+```blood
+let utc = Pulse.utc(2026, 12, 31, 23, 59, 0)?
+let with_nanos = Pulse.utc_nano(2026, 12, 31, 23, 59, 0, 123456789)?
+let local_meeting = Pulse.local(2026, 12, 31, 15, 0, 0)?
+let paris = Pulse.zone("Europe/Paris", 2026, 12, 31, 15, 0, 0)?
+
+let now_utc = Pulse.utcnow()
+let now_local = Pulse.localnow()
+```
+
+`utc` and `utc_nano` read the fields as UTC (the latter with nanosecond precision). `local` and `local_with_policy` read them in the host timezone. `zone` and `zone_with_policy` resolve them against a named IANA zone loaded from the system timezone database. `fixed_offset(dt, offset_secs)` places a wall-clock `DateTime` at an explicit UTC offset.
+
+### DST folds and gaps
+
+A local wall-clock time can be ambiguous (a fall-back fold) or nonexistent (a spring-forward gap). Choose how to resolve them with a `FoldPolicy` and a `GapPolicy`:
+
+```blood
+// `wall` is a std.time.DateTime wall-clock reading.
+let p = Pulse.local_with_policy(wall, .Earlier, .ShiftForward)?
+```
+
+| Policy | Options |
+| --- | --- |
+| `FoldPolicy` | `.Reject`, `.Earlier`, `.Later` |
+| `GapPolicy` | `.Reject`, `.ShiftForward`, `.ShiftBackward` |
+
+The convenience constructors `Pulse.local` and `Pulse.zone` use `.Reject` for both; use the `_with_policy` variants to choose explicitly. Ambiguous or gapped inputs fail with `PulseError.AmbiguousLocal` or `PulseError.GapLocal` when the policy is `.Reject`.
+
+## Do timestamp arithmetic
+
+```blood
+let start = Pulse.utc(2026, 12, 31, 23, 59, 0)?
+let later = start.add_seconds(90)?
+let earlier = start.sub_seconds(30)?
+let fine = start.add_nanos(1500)?
+```
+
+Arithmetic preserves the context and reports overflow through Blood's error handling. `add` and `sub` also accept a `std.time.Duration`.
+
+## Format and compare
+
+```blood
+let a = Pulse.utc(2026, 12, 31, 23, 59, 0)?
+let b = a.add_seconds(120)?
+
+let iso = a.to_utc_string()                       // 2026-12-31T23:59:00Z
+let rfc = a.to_rfc3339()?                         // RFC 3339 with the context offset
+let parsed = Pulse.parse_rfc3339("2026-12-31T23:59:00Z")?
+
+let order = Pulse.compare(a, b)                   // .Less / .Equal / .Greater
+let a_is_earlier = Pulse.before(a, b)             // true when a is earlier
+```
+
+`to_datetime` converts the instant to a `std.time.DateTime` in the Pulse's context. `parse_rfc3339` normalizes offsets and fractional seconds to the exact UTC instant.
 
 ## Use from Python
 
-The Python package requires Python 3.10 or newer. Build the native library from the repository root, then install the package in editable mode:
+The Python package is a thin FFI wrapper; the datetime semantics live in Blood. Build the native library from the repository root, then install the package in editable mode:
 
 ```sh
 blood build --emit cdylib --emit-header pulse.h
 python -m pip install -e ./python
 ```
 
-On Linux, the package looks for `libpulse.so` in the repository root. If the library is elsewhere, point `PULSE_LIBRARY` to its full path (use the platform's generated library filename, such as `libpulse.dylib` on macOS or `pulse.dll` on Windows):
+On Linux the package looks for `libpulse.so` in the repository root. If the library is elsewhere, point `PULSE_LIBRARY` at its full path (use the platform's library filename, such as `libpulse.dylib` on macOS or `pulse.dll` on Windows):
 
 ```sh
 export PULSE_LIBRARY="$PWD/libpulse.so"
@@ -46,78 +116,33 @@ start = Pulse.from_datetime(datetime(2026, 12, 31, 23, 59, 0, tzinfo=timezone.ut
 later = start.add_seconds(90)
 earlier = later.sub_seconds(30)
 
-print(start.isoformat())            # 2026-12-31T23:59:00Z
-print(later.to_datetime())         # 2027-01-01 00:00:30+00:00
-print(earlier.epoch_seconds)
+print(start.isoformat())    # 2026-12-31T23:59:00Z
+print(later.to_datetime())  # 2027-01-01 00:00:30+00:00
 ```
 
-`Pulse.from_epoch_seconds(value)` is also available when you already have a Unix timestamp. `from_datetime` requires a timezone-aware `datetime` with whole-second precision; naive and sub-second values are rejected. The native Blood API currently performs whole-second UTC epoch arithmetic only. Python's standard library handles datetime conversion and display; Blood-backed local-time, IANA-zone, DST, and sub-second operations are not currently provided by the Python package.
-
-## Create timestamps
-
-```blood
-let deadline = Pulse.utc(2026, 12, 31, 23, 59, 0)?
-let local_meeting = Pulse.local(2026, 12, 31, 15, 0, 0)?
-let named_meeting = Pulse.zone("Europe/Paris", 2026, 12, 31, 15, 0, 0)?
-
-let current_utc = Pulse.utcnow()
-let current_local = Pulse.localnow()
-```
-
-`utc` interprets the supplied fields as UTC. `local` interprets them using the host's local timezone. `utcnow` and `localnow` return the current instant in the corresponding context.
-
-### Named-zone limitation
-
-`Pulse.zone(name, ...)` currently resolves the supplied wall-clock fields using the host's local timezone and retains `name` as the display label. It does **not** currently ship or consult a complete IANA timezone database, so it does not guarantee that a name such as `Europe/Paris` determines the correct offset on every host. Use `Pulse.local` when you specifically want host-local timezone rules, including host DST behavior.
-
-## Do timestamp arithmetic
-
-```blood
-let start = Pulse.utc(2026, 12, 31, 23, 59, 0)?
-let after_two_minutes = start.add_secs(120)
-let before_one_minute = start.sub_secs(60)
-
-// Duration-based operations are also available.
-let after_ninety_seconds = start.add(std.time.seconds(90))?
-let one_minute_earlier = start.sub(std.time.seconds(60))?
-```
-
-Arithmetic preserves the timestamp's UTC, local, or named-zone context. `add` and `sub` report overflow through Blood's error handling; the second-based convenience functions return a `Pulse` directly.
-
-## Format and compare
-
-```blood
-let a = Pulse.utc(2026, 12, 31, 23, 59, 0)?
-let b = a.add_secs(120)
-
-let iso = a.to_string()          // 2026-12-31T23:59:00Z
-let labeled = a.to_string_zoned() // 2026-12-31T23:59:00Z [UTC]
-let context = a.zone_label()     // UTC
-
-if a < b {
-    // Pulse values can be compared and sorted.
-}
-```
-
-`to_string()` returns an RFC 3339 UTC rendering of the instant. `to_string_zoned()` adds the stored context label. Comparisons and ordering are available for `Pulse` values.
+`Pulse.from_epoch_seconds(value)` is also available when you already have a Unix timestamp. `from_datetime` requires a timezone-aware `datetime` with whole-second precision; naive and sub-second values are rejected at the FFI boundary. The Python wrapper performs whole-second UTC epoch arithmetic through the native ABI; the local-time, IANA-zone, DST, and sub-second behaviour above is provided by the Blood API.
 
 ## API reference
 
 | API | Purpose |
 | --- | --- |
-| `Pulse.utc(y, mo, d, h, mi, s)` | Build a UTC timestamp |
-| `Pulse.local(y, mo, d, h, mi, s)` | Build a timestamp from host-local wall time |
-| `Pulse.zone(name, y, mo, d, h, mi, s)` | Build a named-label timestamp using host-local resolution (see limitation above) |
-| `Pulse.utcnow()` / `Pulse.localnow()` | Get the current instant in UTC / host-local context |
-| `value.add(duration)` / `value.sub(duration)` | Add or subtract a `std.time.Duration` |
-| `value.add_secs(n)` / `value.sub_secs(n)` | Add or subtract seconds |
-| `value.to_string()` | Format the instant as RFC 3339 UTC |
-| `value.to_string_zoned()` | Format the instant with its context label |
-| `value.zone_label()` | Read `UTC`, `Local`, or the supplied zone name |
-| `a < b`, `a == b`, `values.sort()` | Compare and sort timestamps |
+| `Pulse.utc(y, mo, d, h, mi, s)` | Build a UTC timestamp (whole seconds) |
+| `Pulse.utc_nano(y, mo, d, h, mi, s, nano)` | Build a UTC timestamp with nanoseconds |
+| `Pulse.from_utc(dt)` / `Pulse.from_timestamp(ts)` | Build from a `DateTime` / `Timestamp` |
+| `Pulse.local(y, ...)` / `Pulse.local_with_policy(dt, fold, gap)` | Build from host-local wall time |
+| `Pulse.zone(name, ...)` / `Pulse.zone_with_policy(name, dt, fold, gap)` | Build from a named IANA zone |
+| `Pulse.fixed_offset(dt, offset_secs)` | Build at a fixed UTC offset |
+| `Pulse.utcnow()` / `Pulse.localnow()` | Current instant in UTC / host-local context |
+| `Pulse.in_utc(p)` / `Pulse.in_local(p)` / `Pulse.in_zone(p, name)` | Re-contextualize without changing the instant |
+| `Pulse.add(p, dur)` / `Pulse.sub(p, dur)` | Add or subtract a `std.time.Duration` |
+| `Pulse.add_nanos(p, n)` / `Pulse.add_seconds(p, n)` | Add nanoseconds / seconds |
+| `Pulse.to_datetime(p)` | Convert to a `DateTime` in the context |
+| `Pulse.to_utc_string(p)` / `Pulse.to_rfc3339(p)` | Format as RFC 3339 |
+| `Pulse.parse_rfc3339(text)` | Parse RFC 3339 into a Pulse |
+| `Pulse.compare(a, b)` / `Pulse.before(a, b)` / `Pulse.after(a, b)` | Compare instants |
 
-Invalid date or time fields fail with `std.Malformed`. Operations that need the system clock or local timezone declare their Blood effects in their signatures.
+Invalid date or time fields fail with `std.Malformed`; DST choices fail with `PulseError`. Operations that need the system clock or timezone declare their Blood effects in their signatures.
 
 ## Project status
 
-Pulse is an early-stage project. Its current API is small and may change as the project develops. The named-zone behavior described above is intentionally limited; do not rely on it for IANA-zone scheduling or compliance-sensitive calculations.
+Pulse is an early-stage project. Its API is small and may change as the project develops. Named IANA zones are resolved from the host timezone database, so the target host must provide the required zones.
