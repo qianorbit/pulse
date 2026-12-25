@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulse-blood"
-version = "0.1.0"
-description = "Minimal Python wrapper for Pulse's Blood UTC epoch-second arithmetic"
+version = "0.2.0"
+description = "Nanosecond-precision timestamps with explicit timezone context, backed by the Blood Pulse library"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 

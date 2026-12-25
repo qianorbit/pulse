@@ -1,0 +1,138 @@
+namespace pulse
+
+// ============================================================================
+// C ABI. Every export is total (no `fails`): each error is caught inside the
+// body and reported through the int32 status code. Exports carry no `needs`;
+// each one `provide`s `std.sys.Host` locally, which lets it read the zoneinfo
+// database and the wall clock, so Python passes only integers and bytes.
+//
+// Status: 0 ok, -1 malformed, -2 ambiguous local time, -3 gap local time,
+// -4 offset not minute aligned, -5 offset out of range, -6 overflow,
+// -7 TZif data invalid, -8 zoneinfo I/O failure, -9 invalid argument,
+// -10 output buffer too small (`written` still receives the required length).
+// ============================================================================
+
+const CTX_UTC: u8 = 0u8
+const CTX_LOCAL: u8 = 1u8
+const CTX_IANA: u8 = 2u8
+const CTX_FIXED: u8 = 3u8
+
+const STATUS_OK: i32 = 0i32
+const STATUS_MALFORMED: i32 = -1i32
+const STATUS_AMBIGUOUS: i32 = -2i32
+const STATUS_GAP: i32 = -3i32
+const STATUS_OFFSET_UNALIGNED: i32 = -4i32
+const STATUS_OFFSET_RANGE: i32 = -5i32
+const STATUS_OVERFLOW: i32 = -6i32
+const STATUS_TZ_DATA: i32 = -7i32
+const STATUS_TZ_IO: i32 = -8i32
+const STATUS_INVALID_ARG: i32 = -9i32
+const STATUS_BUFFER_SMALL: i32 = -10i32
+
+/// An instant plus the context that renders it. Layout fixed by `@repr(C)`.
+@repr(C) @derive(Copy, Eq)
+pub struct PulseValue {
+    pub instant_ns: i64
+    pub context: u8
+    pub offset_secs: i32
+    pub reserved: u32
+}
+
+/// Calendar fields of an instant rendered in a context, plus its UTC offset.
+@repr(C) @derive(Copy, Eq)
+pub struct PulseFields {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub nano: u32
+    pub offset_secs: i32
+    pub is_dst: u8
+    pub reserved: [u8; 3]
+}
+
+fn value_of(p: Pulse, tag: u8, offset_secs: i32) -> PulseValue {
+    PulseValue { instant_ns: p.instant.ns, context: tag, offset_secs, reserved: 0u32 }
+}
+
+/// Decode a C context tag. An `.Iana` name arrives separately, because a `str`
+/// cannot live inside a C struct.
+fn context_of(tag: u8, offset_secs: i32, name: str) -> Option<ZoneContext> {
+    match tag {
+        CTX_UTC => .Some(.Utc),
+        CTX_LOCAL => .Some(.HostLocal),
+        CTX_FIXED => .Some(.Fixed { offset_secs }),
+        CTX_IANA => if name.len() == 0u64 { .None } else { .Some(ZoneContext.Iana(name.clone())) },
+        _ => .None,
+    }
+}
+
+/// The zone a context resolves through, or `.None` for pure UTC/fixed offsets.
+fn zone_of(tag: u8, name: str) -> Option<time.TimeZone> needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    match tag {
+        CTX_LOCAL => .Some(host_zone()?),
+        CTX_IANA => .Some(time.load_system(name)?),
+        CTX_UTC => .None,
+        CTX_FIXED => .None,
+        _ => .None,
+    }
+}
+
+/// Offset in effect at `instant` for a context. Zone data is resolved here, so
+/// the caller never has to know about TZif.
+fn offset_in(tag: u8, offset_secs: i32, name: str, instant: std.time.Timestamp) -> i32 needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    match zone_of(tag, name)? {
+        .Some(tz) => tz.offset_at_timestamp(instant).offset_secs,
+        .None => if tag == CTX_FIXED { offset_secs } else { 0i32 },
+    }
+}
+
+/// Render an instant into calendar fields at a known offset.
+fn fields_at(instant: std.time.Timestamp, offset_secs: i32, is_dst: bool) -> PulseFields {
+    let dt = std.time.at_offset(instant, offset_secs.to_i64())
+    PulseFields {
+        year: dt.date.year,
+        month: dt.date.month,
+        day: dt.date.day,
+        hour: dt.time.hour,
+        minute: dt.time.minute,
+        second: dt.time.second,
+        nano: dt.time.nano,
+        offset_secs,
+        is_dst: if is_dst { 1u8 } else { 0u8 },
+        reserved: [0u8; 3],
+    }
+}
+
+/// Build a `Pulse` from civil fields resolved against a zone, honouring the
+/// fold and gap policies. `zone == .None` means "interpret at `offset_secs`".
+fn build_from_civil(zone: Option<time.TimeZone>, offset_secs: i32, dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> Pulse fails { PulseError, std.Overflow } {
+    let context = match zone {
+        .Some(_) => ZoneContext.Iana(""),
+        .None => if offset_secs == 0i32 { ZoneContext.Utc } else { ZoneContext.Fixed { offset_secs } },
+    }
+    let instant = match zone {
+        .Some(tz) => resolve_civil(tz, dt, fold, gap)?,
+        .None => timestamp_from_civil(dt, offset_secs)?,
+    }
+    Pulse { instant, context }
+}
+
+fn copy_out(text: str, mut buf: [u8], mut written: i64) -> i32 {
+    let need = text.len()
+    written = need.to_i64()
+    if buf.len() < need { return STATUS_BUFFER_SMALL }
+    let d = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    while i < need { buf[i] = d[i]; i = i + 1u64 }
+    STATUS_OK
+}
+
+/// Decode a caller-supplied UTF-8 zone name.
+fn decode_name(name: [u8]) -> Result<str, i32> {
+    match (try { std.bytes.to_str(name)? } catch { std.Malformed { .. } => return .Err(STATUS_INVALID_ARG) }) {
+        s => .Ok(s),
+    }
+}

@@ -22,9 +22,53 @@
 extern "C" {
 #endif
 
+typedef struct pulse_PulseValue {
+    int64_t instant_ns;
+    uint8_t context;
+    int32_t offset_secs;
+    uint32_t reserved;
+} pulse_PulseValue;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(pulse_PulseValue) == 24, "pulse_PulseValue size mismatch");
+static_assert(alignof(pulse_PulseValue) == 8, "pulse_PulseValue alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(pulse_PulseValue) == 24, "pulse_PulseValue size mismatch");
+_Static_assert(_Alignof(pulse_PulseValue) == 8, "pulse_PulseValue alignment mismatch");
+#endif
+
+typedef struct pulse_PulseFields {
+    int32_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    uint32_t nano;
+    int32_t offset_secs;
+    uint8_t is_dst;
+    uint8_t reserved[3];
+} pulse_PulseFields;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(pulse_PulseFields) == 24, "pulse_PulseFields size mismatch");
+static_assert(alignof(pulse_PulseFields) == 4, "pulse_PulseFields alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(pulse_PulseFields) == 24, "pulse_PulseFields size mismatch");
+_Static_assert(_Alignof(pulse_PulseFields) == 4, "pulse_PulseFields alignment mismatch");
+#endif
+
 extern int64_t pulse_abi_identity(int64_t value);
+extern int32_t pulse_add_ns(const pulse_PulseValue *value, int64_t delta_ns, pulse_PulseValue *out);
 extern int64_t pulse_add_seconds(int64_t epoch_seconds, int64_t delta_seconds);
+extern int32_t pulse_compare(const pulse_PulseValue *a, const pulse_PulseValue *b, int32_t *out);
+extern int32_t pulse_format_rfc3339(const pulse_PulseValue *value, const uint8_t *name_ptr, size_t name_len, uint8_t *buf_ptr, size_t buf_len, int64_t *written);
+extern int32_t pulse_format_utc(const pulse_PulseValue *value, uint8_t *buf_ptr, size_t buf_len, int64_t *written);
+extern int32_t pulse_from_civil(uint8_t context, const uint8_t *name_ptr, size_t name_len, int32_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t minute, uint8_t second, uint32_t nano, int32_t offset_secs, uint8_t fold, uint8_t gap, pulse_PulseValue *out);
+extern int32_t pulse_from_epoch_ns(int64_t ns, uint8_t context, int32_t offset_secs, const uint8_t *name_ptr, size_t name_len, pulse_PulseValue *out);
+extern int32_t pulse_in_context(const pulse_PulseValue *value, uint8_t context, int32_t offset_secs, pulse_PulseValue *out);
+extern int32_t pulse_now(uint8_t context, int32_t offset_secs, pulse_PulseValue *out);
+extern int32_t pulse_parse_rfc3339(const uint8_t *text_ptr, size_t text_len, pulse_PulseValue *out);
 extern int64_t pulse_sub_seconds(int64_t epoch_seconds, int64_t delta_seconds);
+extern int32_t pulse_to_fields(const pulse_PulseValue *value, const uint8_t *name_ptr, size_t name_len, pulse_PulseFields *out);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

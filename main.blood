@@ -143,6 +143,119 @@ pub fn Pulse.parse_rfc3339(text: str) -> Pulse fails { std.Malformed } { Pulse.f
 @export("pulse_add_seconds") pub fn pulse_add_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 { epoch_seconds + delta_seconds }
 @export("pulse_sub_seconds") pub fn pulse_sub_seconds(epoch_seconds: i64, delta_seconds: i64) -> i64 { epoch_seconds - delta_seconds }
 
+/// Build a value from a UTC epoch instant and an explicit context.
+@export("pulse_from_epoch_ns") pub fn pulse_from_epoch_ns(ns: i64, context: u8, offset_secs: i32, name: [u8], mut out: PulseValue) -> i32 {
+    match context_of(context, offset_secs, "") {
+        .Some(_) => {}
+        .None => if context != CTX_IANA { return STATUS_INVALID_ARG },
+    }
+    out = PulseValue { instant_ns: ns, context, offset_secs: if context == CTX_FIXED { offset_secs } else { 0i32 }, reserved: 0u32 }
+    STATUS_OK
+}
+
+/// Build from civil fields, resolving a named or host-local zone with policies.
+@export("pulse_from_civil") pub fn pulse_from_civil(context: u8, name: [u8], year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, nano: u32, offset_secs: i32, fold: u8, gap: u8, mut out: PulseValue) -> i32 {
+    provide { std.sys.Host } {
+        let zone_name = match decode_name(name) {
+            .Ok(s) => s,
+            .Err(c) => return c,
+        }
+        let dt = try { civil(year, month.to_i32(), day.to_i32(), hour.to_i32(), minute.to_i32(), second.to_i32(), nano)? } catch { std.Malformed { .. } => return STATUS_MALFORMED }
+        let fp = match fold { 0u8 => FoldPolicy.Reject, 1u8 => FoldPolicy.Earlier, 2u8 => FoldPolicy.Later, _ => return STATUS_INVALID_ARG }
+        let gp = match gap { 0u8 => GapPolicy.Reject, 1u8 => GapPolicy.ShiftForward, 2u8 => GapPolicy.ShiftBackward, _ => return STATUS_INVALID_ARG }
+        let zone = try { zone_of(context, zone_name)? } catch { time.TzError { .. } => return STATUS_TZ_DATA, std.sys.IoError { .. } => return STATUS_TZ_IO }
+        let p = try { build_from_civil(zone, offset_secs, dt, fp, gp)? } catch { PulseError.AmbiguousLocal => return STATUS_AMBIGUOUS, PulseError.GapLocal => return STATUS_GAP, PulseError.OffsetNotMinuteAligned => return STATUS_OFFSET_UNALIGNED, PulseError.OffsetOutOfRange => return STATUS_OFFSET_RANGE, std.Overflow { .. } => return STATUS_OVERFLOW }
+        out = value_of(p, context, if context == CTX_FIXED { offset_secs } else { 0i32 })
+        STATUS_OK
+    }
+}
+
+/// Current instant in the requested context.
+@export("pulse_now") pub fn pulse_now(context: u8, offset_secs: i32, mut out: PulseValue) -> i32 {
+    provide { std.sys.Host } {
+        if context > CTX_FIXED { return STATUS_INVALID_ARG }
+        let ns = std.sys.Clock.wall().ns
+        out = PulseValue { instant_ns: ns, context, offset_secs: if context == CTX_FIXED { offset_secs } else { 0i32 }, reserved: 0u32 }
+        STATUS_OK
+    }
+}
+
+/// Parse RFC 3339 text; the result is always a UTC instant.
+@export("pulse_parse_rfc3339") pub fn pulse_parse_rfc3339(text: [u8], mut out: PulseValue) -> i32 {
+    let s = match decode_name(text) {
+        .Ok(v) => v,
+        .Err(c) => return c,
+    }
+    let ts = try { std.time.parse_rfc3339(s)? } catch { std.Malformed { .. } => return STATUS_MALFORMED }
+    out = PulseValue { instant_ns: ts.ns, context: CTX_UTC, offset_secs: 0i32, reserved: 0u32 }
+    STATUS_OK
+}
+
+/// Re-contextualize a value without changing its instant.
+@export("pulse_in_context") pub fn pulse_in_context(value: PulseValue, context: u8, offset_secs: i32, mut out: PulseValue) -> i32 {
+    if context > CTX_FIXED { return STATUS_INVALID_ARG }
+    out = PulseValue { instant_ns: value.instant_ns, context, offset_secs: if context == CTX_FIXED { offset_secs } else { 0i32 }, reserved: 0u32 }
+    STATUS_OK
+}
+
+/// Add a signed nanosecond delta.
+@export("pulse_add_ns") pub fn pulse_add_ns(value: PulseValue, delta_ns: i64, mut out: PulseValue) -> i32 {
+    let ns = try { value.instant_ns.checked_add(delta_ns)? } catch { std.Overflow { .. } => return STATUS_OVERFLOW }
+    out = PulseValue { instant_ns: ns, context: value.context, offset_secs: value.offset_secs, reserved: 0u32 }
+    STATUS_OK
+}
+
+/// Compare two instants: -1 less, 0 equal, 1 greater.
+@export("pulse_compare") pub fn pulse_compare(a: PulseValue, b: PulseValue, mut out: i32) -> i32 {
+    out = if a.instant_ns < b.instant_ns { -1i32 } else if a.instant_ns > b.instant_ns { 1i32 } else { 0i32 }
+    STATUS_OK
+}
+
+/// Render RFC 3339 in the value's context. Two-phase: a short buffer returns
+/// `STATUS_BUFFER_SMALL` and still reports the required length in `written`.
+@export("pulse_format_rfc3339") pub fn pulse_format_rfc3339(value: PulseValue, name: [u8], mut buf: [u8], mut written: i64) -> i32 {
+    provide { std.sys.Host } {
+        let zone_name = match decode_name(name) {
+            .Ok(s) => s,
+            .Err(c) => return c,
+        }
+        if value.context > CTX_FIXED { return STATUS_INVALID_ARG }
+        let instant = std.time.Timestamp { ns: value.instant_ns }
+        let offset_secs = try { offset_in(value.context, value.offset_secs, zone_name, instant)? } catch { time.TzError { .. } => return STATUS_TZ_DATA, std.sys.IoError { .. } => return STATUS_TZ_IO }
+        let text = try { format_offset(instant, offset_secs)? } catch { PulseError.AmbiguousLocal => return STATUS_AMBIGUOUS, PulseError.GapLocal => return STATUS_GAP, PulseError.OffsetNotMinuteAligned => return STATUS_OFFSET_UNALIGNED, PulseError.OffsetOutOfRange => return STATUS_OFFSET_RANGE }
+        copy_out(text, mut buf, mut written)
+    }
+}
+
+/// Render the instant as UTC RFC 3339.
+@export("pulse_format_utc") pub fn pulse_format_utc(value: PulseValue, mut buf: [u8], mut written: i64) -> i32 {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: value.instant_ns })
+    copy_out(text, mut buf, mut written)
+}
+
+/// Calendar fields of the instant in the value's context.
+@export("pulse_to_fields") pub fn pulse_to_fields(value: PulseValue, name: [u8], mut out: PulseFields) -> i32 {
+    provide { std.sys.Host } {
+        let zone_name = match decode_name(name) {
+            .Ok(s) => s,
+            .Err(c) => return c,
+        }
+        if value.context > CTX_FIXED { return STATUS_INVALID_ARG }
+        let instant = std.time.Timestamp { ns: value.instant_ns }
+        let zone = try { zone_of(value.context, zone_name)? } catch { time.TzError { .. } => return STATUS_TZ_DATA, std.sys.IoError { .. } => return STATUS_TZ_IO }
+        match zone {
+            .Some(tz) => {
+                let info = tz.offset_at_timestamp(instant)
+                out = fields_at(instant, info.offset_secs, info.is_dst)
+            }
+            .None => {
+                let offset_secs = if value.context == CTX_FIXED { value.offset_secs } else { 0i32 }
+                out = fields_at(instant, offset_secs, false)
+            }
+        }
+        STATUS_OK
+    }
+}
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let p = Pulse.utc_nano(2026, 12, 25, 9, 49, 0, 123000000u32)?
     std.sys.Stdio.write_out("${p.to_utc_string()}\n")?
@@ -188,4 +301,68 @@ test "explicit Paris fold and gap policies" {
         let rejected = try { Pulse.zone_with_policy("Europe/Paris", gap, .Reject, .Reject)?; false } catch { PulseError.AmbiguousLocal => false, PulseError.GapLocal => true, PulseError.OffsetNotMinuteAligned => false, PulseError.OffsetOutOfRange => false, std.Overflow { .. } => false, time.TzError { .. } => false, std.sys.IoError { .. } => false }
         assert rejected
     }
+}
+// ---- C ABI tests ------------------------------------------------------------
+
+test "ABI: UTC nanoseconds round-trip through the C value" {
+    let v = PulseValue { instant_ns: 0i64, context: 0u8, offset_secs: 0i32, reserved: 0u32 }
+    assert pulse_from_epoch_ns(1577934245123456789i64, 0u8, 0i32, b"", mut v) == 0i32
+    assert v.instant_ns == 1577934245123456789i64
+    let buf: [u8; 64] = [0u8; 64]
+    let written: i64 = 0i64
+    assert pulse_format_utc(v, mut buf, mut written) == 0i32
+    assert written == 30i64
+}
+
+test "ABI: Paris offsets come from the system TZif data" {
+    provide { std.sys.Host } {
+        let w = PulseValue { instant_ns: 0i64, context: 2u8, offset_secs: 0i32, reserved: 0u32 }
+        assert pulse_from_civil(2u8, b"Europe/Paris", 2024i32, 1u8, 15u8, 12u8, 0u8, 0u8, 0u32, 0i32, 0u8, 0u8, mut w) == 0i32
+        let s = PulseValue { instant_ns: 0i64, context: 2u8, offset_secs: 0i32, reserved: 0u32 }
+        assert pulse_from_civil(2u8, b"Europe/Paris", 2024i32, 7u8, 15u8, 12u8, 0u8, 0u8, 0u32, 0i32, 0u8, 0u8, mut s) == 0i32
+        let fw = PulseFields { year: 0i32, month: 0u8, day: 0u8, hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32, offset_secs: 0i32, is_dst: 0u8, reserved: [0u8; 3] }
+        assert pulse_to_fields(w, b"Europe/Paris", mut fw) == 0i32
+        assert fw.offset_secs == 3600i32
+        assert fw.is_dst == 0u8
+        let fs = PulseFields { year: 0i32, month: 0u8, day: 0u8, hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32, offset_secs: 0i32, is_dst: 0u8, reserved: [0u8; 3] }
+        assert pulse_to_fields(s, b"Europe/Paris", mut fs) == 0i32
+        assert fs.offset_secs == 7200i32
+        assert fs.is_dst == 1u8
+    }
+}
+
+test "ABI: fold and gap policies report distinct status codes" {
+    provide { std.sys.Host } {
+        let e = PulseValue { instant_ns: 0i64, context: 2u8, offset_secs: 0i32, reserved: 0u32 }
+        assert pulse_from_civil(2u8, b"Europe/Paris", 2024i32, 10u8, 27u8, 2u8, 30u8, 0u8, 0u32, 0i32, 1u8, 0u8, mut e) == 0i32
+        let l = PulseValue { instant_ns: 0i64, context: 2u8, offset_secs: 0i32, reserved: 0u32 }
+        assert pulse_from_civil(2u8, b"Europe/Paris", 2024i32, 10u8, 27u8, 2u8, 30u8, 0u8, 0u32, 0i32, 2u8, 0u8, mut l) == 0i32
+        assert e.instant_ns < l.instant_ns
+        let r = PulseValue { instant_ns: 0i64, context: 2u8, offset_secs: 0i32, reserved: 0u32 }
+        assert pulse_from_civil(2u8, b"Europe/Paris", 2024i32, 10u8, 27u8, 2u8, 30u8, 0u8, 0u32, 0i32, 0u8, 0u8, mut r) == -2i32
+        let g = PulseValue { instant_ns: 0i64, context: 2u8, offset_secs: 0i32, reserved: 0u32 }
+        assert pulse_from_civil(2u8, b"Europe/Paris", 2024i32, 3u8, 31u8, 2u8, 30u8, 0u8, 0u32, 0i32, 0u8, 0u8, mut g) == -3i32
+    }
+}
+
+test "ABI: arithmetic, comparison and RFC 3339 parse" {
+    let a = PulseValue { instant_ns: 100i64, context: 0u8, offset_secs: 0i32, reserved: 0u32 }
+    let b = PulseValue { instant_ns: 0i64, context: 0u8, offset_secs: 0i32, reserved: 0u32 }
+    assert pulse_add_ns(a, 50i64, mut b) == 0i32
+    assert b.instant_ns == 150i64
+    let order: i32 = 0i32
+    assert pulse_compare(a, b, mut order) == 0i32
+    assert order == -1i32
+    let o = PulseValue { instant_ns: 0i64, context: 0u8, offset_secs: 0i32, reserved: 0u32 }
+    assert pulse_parse_rfc3339(b"2026-11-06T22:05:00.125+01:00", mut o) == 0i32
+    assert o.instant_ns == 1793999100125000000i64
+    assert pulse_parse_rfc3339(b"not a timestamp", mut o) == -1i32
+}
+
+test "ABI: a short buffer reports the required length" {
+    let v = PulseValue { instant_ns: 1577934245123456789i64, context: 0u8, offset_secs: 0i32, reserved: 0u32 }
+    let small: [u8; 4] = [0u8; 4]
+    let written: i64 = 0i64
+    assert pulse_format_utc(v, mut small, mut written) == -10i32
+    assert written == 30i64
 }
