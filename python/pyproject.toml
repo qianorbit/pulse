@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulse-blood"
-version = "0.2.0"
+version = "0.0.1"
 description = "Nanosecond-precision timestamps with explicit timezone context, backed by the Blood Pulse library"
 requires-python = ">=3.10"
 license = { text = "MIT" }

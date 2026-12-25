@@ -42,6 +42,35 @@ fn host_zone() -> time.TimeZone needs { std.sys.Fs } fails { time.TzError, std.s
     time.TimeZone.parse(bytes.view_of())?
 }
 
+/// Join a zoneinfo directory with an IANA zone name, accepting either separator.
+fn join_zone_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") || dir.ends_with("\\") { "${dir}${name}" } else { "${dir}/${name}" }
+}
+
+/// Read `PULSE_TZDIR`, returning an empty string when it is unset.
+fn env_tzdir() -> str needs { std.sys.Env } {
+    std.os.env("PULSE_TZDIR") ?? ""
+}
+
+/// Load a named IANA zone, trying an explicit directory before the platform default.
+///
+/// Lookup order: `PULSE_TZDIR` when set, then `time.DEFAULT_ZONEINFO_DIR`. The first
+/// directory that actually yields a parsable zone wins, so a missing or incomplete
+/// directory degrades to the next candidate instead of hard-failing. On Windows the
+/// POSIX default does not exist, so consumers point `PULSE_TZDIR` at bundled tzdata.
+fn load_zone(name: str) -> time.TimeZone needs { std.sys.Env, std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    let override = env_tzdir()
+    if override.len() > 0u64 {
+        let hit: Option<time.TimeZone> = try { .Some(time.load_from_dir(override, name)?) } catch { std.sys.IoError { .. } => .None, time.TzError { .. } => .None }
+        if hit is .Some(tz) { return tz }
+    }
+    let fallback: Option<time.TimeZone> = try { .Some(time.load_from_dir(time.DEFAULT_ZONEINFO_DIR, name)?) } catch { std.sys.IoError { .. } => .None, time.TzError { .. } => .None }
+    match fallback {
+        .Some(tz) => tz,
+        .None => fail std.sys.IoError { kind: .NotFound, path: join_zone_path(time.DEFAULT_ZONEINFO_DIR, name) },
+    }
+}
+
 fn resolve_civil(tz: time.TimeZone, dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> std.time.Timestamp fails { PulseError, std.Overflow } {
     let wall = wall_seconds(dt)
     match tz.resolve_civil(dt) {
@@ -70,12 +99,12 @@ fn resolve_civil(tz: time.TimeZone, dt: std.time.DateTime, fold: FoldPolicy, gap
     }
 }
 
-fn offset_for(context: ZoneContext, instant: std.time.Timestamp) -> i32 needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+fn offset_for(context: ZoneContext, instant: std.time.Timestamp) -> i32 needs { std.sys.Fs, std.sys.Env } fails { time.TzError, std.sys.IoError } {
     match context {
         .Utc => 0i32,
         .Fixed { offset_secs } => offset_secs,
         .HostLocal => host_zone()?.offset_at_timestamp(instant).offset_secs,
-        .Iana(name) => time.load_system(name)?.offset_at_timestamp(instant).offset_secs,
+        .Iana(name) => load_zone(name)?.offset_at_timestamp(instant).offset_secs,
     }
 }
 fn two_digits(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
@@ -104,9 +133,9 @@ pub fn Pulse.localnow() -> Pulse needs { std.sys.Clock } { Pulse { instant: std.
 /// Legacy constructors reject DST folds and gaps; use the policy-taking variants to choose explicitly.
 pub fn Pulse.local(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Fs } fails { std.Malformed, std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse.local_with_policy(civil(y, mo, d, h, mi, s, 0u32)?, .Reject, .Reject)? }
 pub fn Pulse.local_with_policy(dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> Pulse needs { std.sys.Fs } fails { std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse { instant: resolve_civil(host_zone()?, dt, fold, gap)?, context: .HostLocal } }
-pub fn Pulse.zone(name: str, y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Fs } fails { std.Malformed, std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse.zone_with_policy(name.clone(), civil(y, mo, d, h, mi, s, 0u32)?, .Reject, .Reject)? }
-pub fn Pulse.zone_with_policy(move name: str, dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> Pulse needs { std.sys.Fs } fails { std.Overflow, PulseError, time.TzError, std.sys.IoError } {
-    let tz = time.load_system(name.clone())?
+pub fn Pulse.zone(name: str, y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> Pulse needs { std.sys.Fs, std.sys.Env } fails { std.Malformed, std.Overflow, PulseError, time.TzError, std.sys.IoError } { Pulse.zone_with_policy(name.clone(), civil(y, mo, d, h, mi, s, 0u32)?, .Reject, .Reject)? }
+pub fn Pulse.zone_with_policy(move name: str, dt: std.time.DateTime, fold: FoldPolicy, gap: GapPolicy) -> Pulse needs { std.sys.Fs, std.sys.Env } fails { std.Overflow, PulseError, time.TzError, std.sys.IoError } {
+    let tz = load_zone(name.clone())?
     Pulse { instant: resolve_civil(tz, dt, fold, gap)?, context: .Iana(name) }
 }
 pub fn Pulse.fixed_offset(dt: std.time.DateTime, offset_secs: i32) -> Pulse fails { std.Overflow } { Pulse { instant: timestamp_from_civil(dt, offset_secs)?, context: .Fixed { offset_secs } } }
@@ -126,16 +155,16 @@ pub fn Pulse.compare(a: Pulse, b: Pulse) -> PulseOrdering { if a.instant.ns < b.
 pub fn Pulse.before(a: Pulse, b: Pulse) -> bool { a.instant.ns < b.instant.ns }
 pub fn Pulse.after(a: Pulse, b: Pulse) -> bool { a.instant.ns > b.instant.ns }
 
-pub fn Pulse.to_datetime(p: Pulse) -> std.time.DateTime needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+pub fn Pulse.to_datetime(p: Pulse) -> std.time.DateTime needs { std.sys.Fs, std.sys.Env } fails { time.TzError, std.sys.IoError } {
     match p.context {
         .Utc => std.time.utc(p.instant),
         .Fixed { offset_secs } => std.time.at_offset(p.instant, offset_secs.to_i64()),
         .HostLocal => host_zone()?.date_time_at(p.instant),
-        .Iana(name) => time.load_system(name)?.date_time_at(p.instant),
+        .Iana(name) => load_zone(name)?.date_time_at(p.instant),
     }
 }
 pub fn Pulse.to_utc_string(p: Pulse) -> str { std.time.format_rfc3339(p.instant) }
-pub fn Pulse.to_rfc3339(p: Pulse) -> str needs { std.sys.Fs } fails { PulseError, time.TzError, std.sys.IoError } { format_offset(p.instant, offset_for(p.context, p.instant)?)? }
+pub fn Pulse.to_rfc3339(p: Pulse) -> str needs { std.sys.Fs, std.sys.Env } fails { PulseError, time.TzError, std.sys.IoError } { format_offset(p.instant, offset_for(p.context, p.instant)?)? }
 /// RFC3339 offsets and fractions are normalized to the exact UTC instant.
 pub fn Pulse.parse_rfc3339(text: str) -> Pulse fails { std.Malformed } { Pulse.from_timestamp(std.time.parse_rfc3339(text)?) }
 
@@ -276,6 +305,25 @@ test "arithmetic overflow and instant comparison" {
     let b = a.add_nanos(1i64)?
     assert Pulse.compare(a, b) == .Less
 }
+test "bundled tzdata resolves named zones without the system database" {
+    provide { std.sys.Host } {
+        let dir = "/root/workspace/pulse/tzdata"
+        let sh = time.load_from_dir(dir, "Asia/Shanghai")?
+        let sh_t = std.time.Timestamp { ns: 1720000000000000000i64 }
+        assert sh.offset_at_timestamp(sh_t).offset_secs == 28800i32
+        let paris = time.load_from_dir(dir, "Europe/Paris")?
+        assert paris.offset_at_timestamp(sh_t).offset_secs == 7200i32
+        let ny = time.load_from_dir(dir, "America/New_York")?
+        assert ny.offset_at_timestamp(sh_t).offset_secs == -14400i32
+    }
+}
+
+test "zone path joins both separators" {
+    assert join_zone_path("/usr/share/zoneinfo", "Europe/Paris") == "/usr/share/zoneinfo/Europe/Paris"
+    assert join_zone_path("/usr/share/zoneinfo/", "Europe/Paris") == "/usr/share/zoneinfo/Europe/Paris"
+    assert join_zone_path("C:\\zoneinfo", "Europe/Paris") == "C:\\zoneinfo/Europe/Paris"
+}
+
 test "named Paris zone formats standard and daylight offsets" {
     provide { std.sys.Host } {
         let winter = Pulse.zone_with_policy("Europe/Paris", civil(2024, 1, 15, 12, 0, 0, 0u32)?, .Reject, .Reject)?

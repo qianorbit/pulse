@@ -9,8 +9,8 @@ All datetime semantics live in Blood — civil-to-instant conversion, IANA zone 
 ## Requirements
 
 - Blood compiler **0.0.23**
-- A host timezone database: `/usr/share/zoneinfo` for named zones and `/etc/localtime` for host-local time
 - Python 3.10 or newer (only if you use the Python binding)
+- Timezone data for named zones: the repository ships a bundled set, and the POSIX system directory is used as a fallback (see [Timezone data](#timezone-data))
 
 ## Quick start (Blood)
 
@@ -18,6 +18,28 @@ All datetime semantics live in Blood — civil-to-instant conversion, IANA zone 
 blood run     # print the bundled example
 blood test    # run the test suite
 ```
+
+## Timezone data
+
+Named IANA zones need TZif data. Pulse looks for it in this order:
+
+1. `PULSE_TZDIR`, when the environment variable is set and non-empty
+2. The system zoneinfo directory, `/usr/share/zoneinfo`
+
+This repository bundles a small set of high-traffic zones so named zones work on Windows, which has no `/usr/share/zoneinfo`:
+
+| Zone | Zone | Zone |
+| --- | --- | --- |
+| `Etc/UTC` | `Europe/London` | `Europe/Berlin` |
+| `Europe/Paris` | `America/New_York` | `America/Chicago` |
+| `America/Denver` | `America/Los_Angeles` | `Asia/Shanghai` |
+| `Asia/Tokyo` | `Asia/Kolkata` | `Australia/Sydney` |
+
+The Python binding sets `PULSE_TZDIR` to that bundled directory when you have not set it yourself, so named zones work out of the box. A pure-Blood consumer should set `PULSE_TZDIR` or have system zoneinfo available.
+
+Host-local time (`Pulse.local`, `Pulse.localnow`, the `.Local` context) needs no data files at all — it asks the operating system, which on Windows means the dynamic timezone API.
+
+A zone outside the bundled set is resolved from system zoneinfo when present. If neither source has it, the call fails with `ZoneDataError` (Python) or `std.sys.IoError` (Blood) rather than silently falling back to UTC.
 
 ## Core concepts
 
@@ -213,5 +235,7 @@ All of these except `OverflowError` derive from `PulseError`.
 
 - An instant is a signed 64-bit count of nanoseconds, so the representable range is roughly 1677–2262.
 - Leap seconds are ignored, matching Unix time.
-- Named zones and host-local time read the host timezone database; a machine without it can still use UTC and fixed offsets.
+- Named zones read TZif data from `PULSE_TZDIR` or the system zoneinfo directory. The bundled set covers 12 common zones; anything else needs system data or your own `PULSE_TZDIR`.
+- Host-local time needs no data files on any platform; it uses the operating system's own timezone API.
+- A machine with neither bundled nor system zoneinfo can still use UTC and fixed offsets.
 - The Python binding reads the zone name from its own state, so keep it in mind when you serialize values across processes.

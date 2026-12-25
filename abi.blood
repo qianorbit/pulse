@@ -70,10 +70,10 @@ fn context_of(tag: u8, offset_secs: i32, name: str) -> Option<ZoneContext> {
 }
 
 /// The zone a context resolves through, or `.None` for pure UTC/fixed offsets.
-fn zone_of(tag: u8, name: str) -> Option<time.TimeZone> needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+fn zone_of(tag: u8, name: str) -> Option<time.TimeZone> needs { std.sys.Fs, std.sys.Env } fails { time.TzError, std.sys.IoError } {
     match tag {
         CTX_LOCAL => .Some(host_zone()?),
-        CTX_IANA => .Some(time.load_system(name)?),
+        CTX_IANA => .Some(load_zone(name)?),
         CTX_UTC => .None,
         CTX_FIXED => .None,
         _ => .None,
@@ -82,7 +82,7 @@ fn zone_of(tag: u8, name: str) -> Option<time.TimeZone> needs { std.sys.Fs } fai
 
 /// Offset in effect at `instant` for a context. Zone data is resolved here, so
 /// the caller never has to know about TZif.
-fn offset_in(tag: u8, offset_secs: i32, name: str, instant: std.time.Timestamp) -> i32 needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+fn offset_in(tag: u8, offset_secs: i32, name: str, instant: std.time.Timestamp) -> i32 needs { std.sys.Fs, std.sys.Env } fails { time.TzError, std.sys.IoError } {
     match zone_of(tag, name)? {
         .Some(tz) => tz.offset_at_timestamp(instant).offset_secs,
         .None => if tag == CTX_FIXED { offset_secs } else { 0i32 },

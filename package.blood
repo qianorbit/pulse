@@ -1,6 +1,6 @@
 Package {
     name: "pulse"
-    version: "0.2.0"
+    version: "0.0.1"
     entry: "pulse.main"
     deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }, Dep { name: "abi", source: .Blood }]
     ffi: Ffi { symbols: ["pulse_*"] }

@@ -17,7 +17,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, NamedTuple, Optional
 
-__version__ = "0.2.0"
+__version__ = "0.0.1"
+
+
+def _default_tzdir() -> None:
+    """Point ``PULSE_TZDIR`` at bundled tzdata unless the user set it.
+
+    The Blood core resolves named IANA zones from ``PULSE_TZDIR`` when set and
+    otherwise falls back to the POSIX system directory. Windows has no
+    ``/usr/share/zoneinfo``, so the bundled set makes named zones work there
+    out of the box; on POSIX hosts the system data still wins for any zone
+    missing from the bundle because the Blood resolver falls through.
+    """
+    bundled = Path(__file__).resolve().parent.parent.parent / "tzdata"
+    if bundled.is_dir():
+        os.environ.setdefault("PULSE_TZDIR", str(bundled))
+
+
+_default_tzdir()
 
 
 # --------------------------------------------------------------------------
