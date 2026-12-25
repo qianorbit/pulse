@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Blood compiler 0.0.22 or compatible
+- Blood compiler 0.0.23 or compatible
 - A host timezone database for local and named-zone operations (`/etc/localtime` and `/usr/share/zoneinfo`)
 
 ## Get started
